@@ -179,3 +179,19 @@ export const SAFETY_DISCLAIMER =
   'Educational screening demo, not a medical diagnosis.';
 export const COHORT_WARNING =
   'This model was trained only on women of Pima heritage aged 21+, so its predictions may be unreliable for other populations, males, or anyone under 21.';
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  createdAt: string;
+  isError?: boolean;
+}
+
+export interface ChatStatus {
+  configured: boolean;
+  host?: string;
+  authConfigured?: boolean;
+  error?: string;
+  checkedAt: string;
+}

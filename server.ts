@@ -614,6 +614,253 @@ app.get('/api/dataset', (_req: Request, res: Response) => {
   }
 });
 
+// ---------- n8n MCP Client Workflow Chat Proxy ----------
+const CHAT_TIMEOUT_MS = 35000;
+const ChatRequestSchema = z.object({
+  message: z.string().trim().min(1, 'Please enter a message.').max(2000, 'Message is too long.'),
+  sessionId: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9_-]{8,128}$/, 'Invalid session identifier.')
+    .optional(),
+});
+
+function isBlockedHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    host === '169.254.169.254' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 10 || a === 127 || (a === 169 && b === 254)) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+
+const DEFAULT_N8N_CHAT_URL =
+  'https://workflow01.app.n8n.cloud/webhook/8e43a95e-4c61-4e47-95be-4c4d06f25773/chat';
+
+function resolveChatWebhookConfig(): { url: URL; authHeader: string | null } | null {
+  const envUrl = process.env.N8N_CHAT_WEBHOOK_URL?.trim();
+  const rawUrl = envUrl && envUrl.length > 0 ? envUrl : DEFAULT_N8N_CHAT_URL;
+  if (!rawUrl) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('N8N_CHAT_WEBHOOK_URL is not a valid URL.');
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('N8N_CHAT_WEBHOOK_URL must use http or https.');
+  }
+
+  if (isBlockedHostname(parsed.hostname)) {
+    throw new Error('N8N_CHAT_WEBHOOK_URL must point to a public endpoint.');
+  }
+
+  const token = process.env.N8N_CHAT_AUTH_TOKEN?.trim();
+  const authHeader = token && token.length > 0 ? `Bearer ${token}` : null;
+  return { url: parsed, authHeader };
+}
+
+function extractReplyFromObject(raw: unknown): string | null {
+  if (raw == null) return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const found = extractReplyFromObject(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    for (const key of ['output', 'text', 'reply', 'response', 'message', 'answer']) {
+      if (key in obj && typeof obj[key] === 'string' && String(obj[key]).trim().length > 0) {
+        return String(obj[key]).trim();
+      }
+    }
+    for (const wrapper of ['data', 'body', 'result', 'payload']) {
+      if (wrapper in obj) {
+        const found = extractReplyFromObject(obj[wrapper]);
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
+
+function parseN8nChatResponse(rawText: string, contentType: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new Error('The n8n chat workflow returned an empty response.');
+  }
+
+  // Handle standard JSON responses
+  if (contentType.includes('application/json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      const reply = extractReplyFromObject(parsed);
+      if (reply) return reply;
+    } catch {
+      // Fall through to NDJSON streaming check
+    }
+  }
+
+  // Handle n8n Chat Trigger streaming NDJSON ({ type: "item", content: "..." })
+  const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().startsWith('{'));
+  if (lines.length > 0) {
+    let assembled = '';
+    let matchedStreamItem = false;
+    for (const line of lines) {
+      try {
+        const chunk = JSON.parse(line) as Record<string, unknown>;
+        if (chunk.type === 'item' && typeof chunk.content === 'string') {
+          assembled += chunk.content;
+          matchedStreamItem = true;
+        }
+      } catch {
+        // Ignore malformed lines
+      }
+    }
+    if (matchedStreamItem && assembled.trim().length > 0) {
+      return assembled.trim();
+    }
+  }
+
+  // Plain-text fallback only when response is readable text (not HTML error page)
+  if (!trimmed.toLowerCase().startsWith('<!doctype') && !trimmed.toLowerCase().startsWith('<html')) {
+    return trimmed;
+  }
+
+  throw new Error('The n8n chat workflow returned an unexpected response format.');
+}
+
+app.get('/api/chat/status', (_req: Request, res: Response) => {
+  try {
+    const cfg = resolveChatWebhookConfig();
+    if (!cfg) {
+      res.json({
+        configured: false,
+        checkedAt: new Date().toISOString(),
+      });
+      return;
+    }
+    res.json({
+      configured: true,
+      host: cfg.url.host,
+      authConfigured: Boolean(cfg.authHeader),
+      checkedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    res.status(500).json({
+      configured: false,
+      error: err instanceof Error ? err.message : 'Invalid chat webhook configuration.',
+      checkedAt: new Date().toISOString(),
+    });
+  }
+});
+
+app.post('/api/chat', async (req: Request, res: Response) => {
+  const parsed = ChatRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Please enter a valid message.',
+    });
+    return;
+  }
+
+  let cfg: ReturnType<typeof resolveChatWebhookConfig>;
+  try {
+    cfg = resolveChatWebhookConfig();
+  } catch (err) {
+    res.status(500).json({
+      configured: false,
+      error: err instanceof Error ? err.message : 'Invalid N8N_CHAT_WEBHOOK_URL configuration.',
+    });
+    return;
+  }
+
+  if (!cfg) {
+    res.status(503).json({
+      configured: false,
+      error:
+        'N8N_CHAT_WEBHOOK_URL is not set yet. In your "When chat message received" node, enable "Make Chat Publicly Available" (Embedded Chat mode), copy the Chat URL, and save it in Secrets.',
+    });
+    return;
+  }
+
+  const sessionId = parsed.data.sessionId || `gp_${Date.now()}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
+
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/plain, */*',
+    };
+    if (cfg.authHeader) {
+      headers['Authorization'] = cfg.authHeader;
+    }
+
+    const upstream = await fetch(cfg.url.toString(), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        action: 'sendMessage',
+        sessionId,
+        chatInput: parsed.data.message,
+      }),
+      signal: controller.signal,
+    });
+
+    const contentType = upstream.headers.get('content-type') || '';
+    const rawText = await upstream.text();
+
+    if (!upstream.ok) {
+      throw new Error(
+        `n8n chat workflow responded with HTTP ${upstream.status}. Verify the workflow is active and public chat is enabled.`
+      );
+    }
+
+    const reply = parseN8nChatResponse(rawText, contentType);
+    res.json({
+      reply,
+      sessionId,
+      receivedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    const message = isTimeout
+      ? 'The n8n chat workflow timed out. Please retry.'
+      : err instanceof Error
+        ? err.message
+        : 'Unable to reach the n8n chat workflow.';
+    res.status(isTimeout ? 504 : 502).json({
+      error: message,
+      retryable: true,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 async function startServer() {
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

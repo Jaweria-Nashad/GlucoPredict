@@ -141,9 +141,11 @@ export function AboutTab() {
             </li>
             <li>
               <strong className="text-slate-900 dark:text-slate-100">Secret isolation:</strong>{' '}
-              The <span className="font-mono text-xs">MCP_SERVER_URL</span> and optional{' '}
-              <span className="font-mono text-xs">MCP_AUTH_TOKEN</span> environment secrets remain
-              strictly on the server and are never exposed to the browser.
+              <span className="font-mono text-xs">MCP_SERVER_URL</span>,{' '}
+              <span className="font-mono text-xs">MCP_AUTH_TOKEN</span>,{' '}
+              <span className="font-mono text-xs">N8N_CHAT_WEBHOOK_URL</span>, and{' '}
+              <span className="font-mono text-xs">N8N_CHAT_AUTH_TOKEN</span> remain strictly on the
+              server and are never exposed to the browser.
             </li>
             <li>
               <strong className="text-slate-900 dark:text-slate-100">No accounts required:</strong>{' '}

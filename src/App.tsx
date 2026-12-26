@@ -4,6 +4,7 @@ import { Moon, Sun } from 'lucide-react';
 import {
   DEFAULT_FORM_VALUES,
   SAFETY_DISCLAIMER,
+  type ChatStatus,
   type DatasetPayload,
   type HistoryEntry,
   type McpStatus,
@@ -27,6 +28,7 @@ import { HistoryTab } from './components/HistoryTab';
 import { DataExplorerTab } from './components/DataExplorerTab';
 import { ModelInfoTab } from './components/ModelInfoTab';
 import { AboutTab } from './components/AboutTab';
+import { ChatWidget } from './components/ChatWidget';
 
 const TABS: Array<{ id: TabId; label: string }> = [
   { id: 'home', label: 'Home' },
@@ -62,6 +64,9 @@ export default function App() {
   const [dataset, setDataset] = useState<DatasetPayload | null>(null);
   const [datasetLoading, setDatasetLoading] = useState(false);
   const [datasetError, setDatasetError] = useState<string | null>(null);
+
+  const [chatStatus, setChatStatus] = useState<ChatStatus | null>(null);
+  const [chatStatusLoading, setChatStatusLoading] = useState(false);
 
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
@@ -117,10 +122,28 @@ export default function App() {
     }
   }, []);
 
+  const fetchChatStatus = useCallback(async () => {
+    setChatStatusLoading(true);
+    try {
+      const res = await fetch('/api/chat/status');
+      const data = (await res.json()) as ChatStatus;
+      setChatStatus(data);
+    } catch {
+      setChatStatus({
+        configured: false,
+        error: 'Could not reach the backend server to check chat status.',
+        checkedAt: new Date().toISOString(),
+      });
+    } finally {
+      setChatStatusLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     void fetchMcpStatus(false);
     void fetchDataset();
-  }, [fetchMcpStatus, fetchDataset]);
+    void fetchChatStatus();
+  }, [fetchMcpStatus, fetchDataset, fetchChatStatus]);
 
   const callPredictionApi = useCallback(
     async (input: ScreeningInput, source: 'predict' | 'what-if'): Promise<PredictionResult> => {
@@ -435,6 +458,13 @@ export default function App() {
           <p>Model trained on women of Pima heritage aged 21+ only · Local browser storage</p>
         </div>
       </footer>
+
+      <ChatWidget
+        chatStatus={chatStatus}
+        chatStatusLoading={chatStatusLoading}
+        onRefreshChatStatus={() => void fetchChatStatus()}
+        latestResult={latestResult}
+      />
     </div>
   );
 }

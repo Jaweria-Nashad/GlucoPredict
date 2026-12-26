@@ -1,0 +1,6 @@
+{
+  "name": "GlucoPredict",
+  "description": "Educational diabetes risk screening web app connected to a live ML model via MCP, with interactive insights, what-if testing, screening history, and dataset exploration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
